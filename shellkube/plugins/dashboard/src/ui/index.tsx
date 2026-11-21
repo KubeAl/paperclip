@@ -248,6 +248,27 @@ function Watch({ companyId, projectId, onEvent, onLost }: { companyId: string; p
   return null;
 }
 
+// Task toolbar: hand a finished task to the SOP builder agent. Renders nothing on tasks that cannot become a SOP.
+export function ToSopButton({ context }: PluginDetailTabProps) {
+  const companyId = context.companyId!, issueId = context.entityId, prefix = context.companyPrefix ?? "";
+  const { data, refresh } = usePluginData<{ eligible: boolean; sop: { identifier: string; status: string } | null }>("sop", { companyId, issueId });
+  const toSop = usePluginAction("toSop");
+  const [busy, setBusy] = useState(false);
+  const show = !!data && (data.eligible || !!data.sop);
+  // The host wraps every taskDetailView in a bordered card; hide that card when there is nothing to show.
+  const hide = useCallback((el: HTMLSpanElement | null) => { const card = el?.closest<HTMLElement>(".rounded-lg"); if (card) card.style.display = show ? "" : "none"; }, [show]);
+  if (!show) return <span ref={hide} />;
+  const box = { fontSize: 12, padding: "4px 10px", borderRadius: 6, border: "1px solid var(--border, #d4d4d8)", background: "transparent", color: "inherit" } as const;
+  if (data!.sop) return <a ref={hide as never} style={{ ...box, textDecoration: "none" }} href={`/${prefix}/issues/${data!.sop.identifier}`}>SOP task {data!.sop.identifier} · {data!.sop.status.replace("_", " ")}</a>;
+  const click = () => {
+    const note = window.prompt("Make this job an Archon SOP? The SOP builder gets a new task that points at this one.\n\nOptional note (how often it comes up, what differs each time):", "");
+    if (note === null) return;
+    setBusy(true);
+    toSop({ companyId, issueId, note }).then(refresh, (e: unknown) => alert(String((e as Error)?.message ?? e))).finally(() => setBusy(false));
+  };
+  return <button ref={hide as never} type="button" style={{ ...box, cursor: busy ? "wait" : "pointer" }} disabled={busy} onClick={click} title="Create a [sop] task for the SOP builder agent">{busy ? "Creating…" : "Make this a SOP"}</button>;
+}
+
 export function ProjectDashboard({ context }: PluginDetailTabProps) {
   const companyId = context.companyId!, projectId = context.entityId, prefix = context.companyPrefix ?? "";
   const { data, refresh, error } = usePluginData<Snap>("dashboard", { companyId, projectId });

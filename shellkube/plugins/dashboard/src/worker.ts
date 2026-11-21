@@ -157,6 +157,50 @@ const plugin = definePlugin({
       return { ok: true, issueId: issue.id, identifier: issue.identifier };
     });
 
+    // "Make this a SOP" button on a finished task: one `[sop]` task for the SOP builder agent, created by the user who clicked.
+    // One per source task (the link is kept on the source task); a cancelled SOP task frees the button again.
+    // shortcut: the builder agent (Perceptor) is a fixed id, move it to instance config when a second company needs the button.
+    const SOP_BUILDER = "e72b71d7-eb7c-43ad-8aa1-10ce4ef2d312";
+    const sopKey = (issueId: string) => ({ scopeKind: "issue" as const, scopeId: issueId, stateKey: "sop" });
+    async function sopLink(issueId: string, companyId: string) {
+      const link = (await ctx.state.get(sopKey(issueId))) as { issueId: string; identifier: string } | null;
+      const sop = link ? await ctx.issues.get(link.issueId, companyId) : null;
+      return sop && sop.status !== "cancelled" ? { issueId: sop.id, identifier: sop.identifier ?? link!.identifier, status: sop.status } : null;
+    }
+    async function sopSource(params: Record<string, unknown>) {
+      const companyId = uuid(params.companyId, "companyId"), issueId = uuid(params.issueId, "issueId");
+      const issue = await ctx.issues.get(issueId, companyId);
+      if (!issue) throw new Error("Task not found in this company");
+      return { companyId, issueId, issue };
+    }
+    ctx.data.register("sop", async (params) => {
+      const { companyId, issueId, issue } = await sopSource(params);
+      // A task that is itself SOP work, or was done by the builder, is not a job to convert.
+      const eligible = issue.status === "done" && !issue.title.startsWith("[sop]") && issue.assigneeAgentId !== SOP_BUILDER;
+      return { eligible, sop: await sopLink(issueId, companyId) };
+    });
+    ctx.actions.register("toSop", async (params, { actor }) => {
+      const userId = user(actor);
+      const { companyId, issueId, issue } = await sopSource(params);
+      const existing = await sopLink(issueId, companyId);
+      if (existing) return { ok: true, ...existing };
+      if (issue.status !== "done") throw new Error("Only a finished task can become a SOP");
+      const ref = issue.identifier ?? issueId, note = str(params.note).slice(0, 2000);
+      const sop = await ctx.issues.create({
+        companyId, assigneeAgentId: SOP_BUILDER, status: "todo", priority: "medium",
+        title: `[sop] ${issue.title}`.slice(0, 200),
+        description: [`**Source task:** ${ref} (finished). Turn the job it did into an Archon SOP.`, "",
+          `**Who runs it:** the agent that did ${ref}${issue.assigneeAgentId ? ` (agent \`${issue.assigneeAgentId}\`)` : ""}, under its own safety and approval rules.`,
+          `**How often:** not stated. Judge it from ${ref} (rounds on that task, similar tasks). If the job will clearly not come back, say so instead of building.`,
+          note ? `\n**From the board user:** ${note}` : "", "",
+          "Sent with the \"Make this a SOP\" button. Dedupe first (REUSE / EXTEND / NEW), then build, dry-run and hand over as your instructions say."]
+          .join("\n"),
+        actor: { actorUserId: userId },
+      });
+      await ctx.state.set(sopKey(issueId), { issueId: sop.id, identifier: sop.identifier ?? "" });
+      return { ok: true, issueId: sop.id, identifier: sop.identifier ?? "", status: sop.status };
+    });
+
     ctx.actions.register("target", async (params, { actor }) => {
       const userId = user(actor);
       const companyId = uuid(params.companyId, "companyId"), projectId = uuid(params.projectId, "projectId");
