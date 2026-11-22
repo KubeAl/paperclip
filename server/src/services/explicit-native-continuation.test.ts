@@ -177,6 +177,27 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     expect(retryBlocked).toEqual(retry === null ? [] : [retry]);
   });
 
+  // shellkube SHEA-798: a disposition-repair run cancelled before dispatch (legacy) left every
+  // later comment waiting on process_identity_missing for a process that never existed.
+  it.each([
+    { shape: "never launched", launched: false },
+    { shape: "had invoked its adapter", launched: true },
+  ])("a cancelled legacy run that $shape gates input on process identity only if it started", async ({ launched }) => {
+    const f = await seed();
+    await db.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.sourceRunId));
+    await db.update(heartbeatRuns).set({ processPid: null, processGroupId: null, runtimeMode: "legacy", status: "cancelled",
+      errorCode: "legacy_disposition_repair_suppressed", nativeIssueId: null, nativeSessionId: null, runnerInstanceId: null })
+      .where(eq(heartbeatRuns.id, f.sourceRunId));
+    await db.update(agents).set({ adapterType: "pi_local" }).where(eq(agents.id, f.agentId)); // Bumble Bee's adapter
+    await db.update(issueRecoveryActions).set({ cause: "legacy_execution_requires_reconciliation" })
+      .where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    if (launched) await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.sourceRunId, agentId: f.agentId,
+      seq: 1, eventType: "adapter.invoke", stream: "system", level: "info", message: "invoked", payload: {} });
+    const { result, blocked } = await readAdmission(f, false);
+    expect(blocked).toEqual(launched ? ["process_identity_missing"] : []);
+    expect(result === null).toBe(launched);
+  });
+
   it("keeps admission and the complete locked session profile while omitting prompt data", async () => {
     const f = await seed();
     const payload = randomBytes(128 * 1024).toString("base64");

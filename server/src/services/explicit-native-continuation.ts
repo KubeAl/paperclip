@@ -8,6 +8,7 @@ import { readTaskRetryIntent, retireTaskRetriesContinuedBy } from "./task-retry.
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
 import { readSystemRecovery, savedFilesUnrecoverable, unrecoverableSavedFilesFailure, unrecoverableSavedFilesNotice } from "./system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
+import { nativeRunNeverLaunchedRunner } from "./environment-lease-release-deferral.js";
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { readMigratedLegacyWorkspaceSource } from "./legacy-workspace-recovery-migration.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
@@ -584,6 +585,8 @@ export async function admitExplicitNativeContinuation(input: {
             !await hasNativeLocalProcessStop(db, companyId, run.id) &&
             !await hasHistoricalSuspendedNativeSession(db, run) &&
             !await nativeRunNeverLaunched(db, run) &&
+            // shellkube: a legacy run cancelled before dispatch (e.g. legacy_disposition_repair_suppressed) never launched a process.
+            !(run.runtimeMode === "legacy" && run.status === "cancelled" && await nativeRunNeverLaunchedRunner(db, run.id, companyId)) &&
             !(run.runtimeMode === "native" &&
               await recordUnidentifiedLocalRunnerStop(db, run, { record: !input.dryRun }))) return blocked("process_identity_missing", "The previous run has no verified stop record. Paperclip cannot start this message yet.");
         if (run.processPid && !processStopped(run.processPid)) return blocked("process_running", "Waiting for the previous process to stop. Your message will start automatically.");
