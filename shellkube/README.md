@@ -31,6 +31,8 @@ HTTPS: `tailscale serve --https=3443 → 127.0.0.1:3100`.
 ## Deploy / rollback
 `shellkube/scripts/deploy.sh` — DB backup → pnpm install → build → restart LaunchAgent → health check.
 Rollback: `git switch -d <previous sha>` + deploy.sh; if a migration broke the DB, restore the backup it printed.
+Build needs (since 2026-12, SHEA-995): `cargo` (in `~/.cargo/bin`; deploy.sh adds it to PATH) for upstream's `paperclip-runnerd`;
+a fresh checkout/worktree also needs `npm ci` in `shellkube/plugins/livepanel` (own lockfile) before its build.
 Last resort: point the LaunchAgent back at the npm CLI (`~/infra/paperclip/ing.paperclip.paperclipai.plist.bak-npm`).
 Note: upstream migrations only go forward — an older build cannot run on a newer DB without restoring a backup.
 
