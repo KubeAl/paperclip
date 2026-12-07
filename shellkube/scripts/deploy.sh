@@ -5,6 +5,7 @@ SRC="$(cd "$(dirname "$0")/../.." && pwd)"
 CFG="$HOME/.paperclip/instances/default/config.json"
 BK="$HOME/infra/paperclip/backups"
 LABEL=ing.paperclip.paperclipai
+export PATH="$HOME/.cargo/bin:$PATH"   # upstream's runner build compiles paperclip-runnerd with cargo (2026-12, SHEA-995)
 cd "$SRC"
 PCLI=(node cli/node_modules/tsx/dist/cli.mjs cli/src/index.ts)   # same entrypoint the LaunchAgent uses
 echo "== backup"; "${PCLI[@]}" db:backup -c "$CFG" --dir "$BK" --filename-prefix pre-deploy --retention-days 60 --json | grep backupFile

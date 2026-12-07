@@ -1,8 +1,10 @@
 import fs from "node:fs";
+import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import postgres from "postgres";
 import {
   createBufferedTextFileWriter,
@@ -11,7 +13,7 @@ import {
   runDatabaseRestore,
   validateDatabaseBackupArtifact,
 } from "./backup-lib.js";
-import { ensurePostgresDatabase } from "./client.js";
+import { closeRegisteredClients, createDb, ensurePostgresDatabase, getPostgresDataDirectory } from "./client.js";
 import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   getEmbeddedPostgresTestSupport,
@@ -19,8 +21,6 @@ import {
 } from "./test-embedded-postgres.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
-const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
-const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 function createTempDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -75,12 +75,6 @@ describe("createBufferedTextFileWriter", () => {
   });
 });
 
-if (!embeddedPostgresSupport.supported) {
-  console.warn(
-    `Skipping embedded Postgres backup tests on this host: ${embeddedPostgresSupport.reason ?? "unsupported environment"}`,
-  );
-}
-
 describe("validateDatabaseBackupArtifact", () => {
   it("rejects near-empty gzip artifacts", async () => {
     const tempDir = createTempDir("paperclip-backup-artifact-empty-");
@@ -133,14 +127,20 @@ describe("validateDatabaseBackupArtifact", () => {
   });
 });
 
-describeEmbeddedPostgres("runDatabaseBackup", () => {
+describe("runDatabaseBackup", () => {
+  let support: ReturnType<typeof getEmbeddedPostgresTestSupport> | undefined;
+  beforeEach(async ({ skip }) => {
+    const result = await (support ??= getEmbeddedPostgresTestSupport());
+    if (!result.supported) skip(result.reason ?? "Embedded PostgreSQL is not supported");
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
   it("preserves a post-pg_dump verification error without falling back or pruning", async () => {
     const connectionString = await createTempDatabase();
     const backupDir = createTempDir("checkpoint-pg-dump-");
     const executable = path.join(backupDir, "pg-dump-fixture");
-    // Large enough to pass validateDatabaseBackupArtifact's minimum gzip size.
-    const dump = "-- PostgreSQL database dump\n-- pg_dump fixture, large enough to pass artifact validation\nSELECT 1;\n";
-    fs.writeFileSync(executable, `#!/bin/sh\ncat <<'EOF'\n${dump}EOF\n`, { mode: 0o700 });
+    // [shellkube #13618] the dump must pass artifact validation (>= MIN_DATABASE_BACKUP_GZIP_BYTES gzipped), else it is an engine failure.
+    const dumpSql = `-- ${randomBytes(96).toString("hex")}\nSELECT 1;\n`;
+    fs.writeFileSync(executable, `#!/bin/sh\nprintf '%s' '${dumpSql}'\n`, { mode: 0o700 });
     const history = path.join(backupDir, "paperclip-history.sql.gz");
     const historyBytes = gzipSync("SELECT 'history';");
     fs.writeFileSync(history, historyBytes);
@@ -155,7 +155,7 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
         retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
         verifyBeforePrune: async archive => {
           verified++;
-          expect(gunzipSync(fs.readFileSync(archive)).toString()).toBe(dump);
+          expect(gunzipSync(fs.readFileSync(archive)).toString()).toBe(dumpSql);
           throw failure;
         },
       })).rejects.toBe(failure);
@@ -724,6 +724,7 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
     20_000,
   );
 
+
   it(
     "does not leave a final empty .sql.gz when pg_dump fails in auto mode",
     async () => {
@@ -777,5 +778,101 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
       ).rejects.toThrow(/too small|no SQL payload/i);
     },
     20_000,
+  );
+});
+
+describe("runDatabaseBackup (local PostgreSQL)", () => {
+  it.skipIf(process.platform === "win32").for([
+    { backupEngine: "javascript", native: false },
+    { backupEngine: "auto", native: false },
+    { backupEngine: "auto", native: true },
+    { backupEngine: "pg_dump", native: true },
+  ] as const)(
+    "backs up and restores over a Unix socket with $backupEngine (native tools: $native)",
+    { timeout: 60_000 },
+    async ({ backupEngine, native }, context) => {
+      const nativeClientMajors: number[] = [];
+      if (native) {
+        for (const command of [process.env.PAPERCLIP_PG_DUMP_PATH || "pg_dump", process.env.PAPERCLIP_PSQL_PATH || "psql"]) {
+          const result = spawnSync(command, ["--version"], { timeout: 5_000, encoding: "utf8" });
+          if (result.status !== 0) {
+            context.skip("Native socket round trip requires both pg_dump and psql");
+          }
+          const major = result.stdout.match(/\(PostgreSQL\)\s+(\d+)/)?.[1];
+          if (!major) context.skip("Cannot determine native PostgreSQL client versions");
+          nativeClientMajors.push(Number(major));
+        }
+      }
+      const options = { localOnly: true };
+      const support = await getEmbeddedPostgresTestSupport(options);
+      if (!support.supported) context.skip(support.reason ?? "Embedded PostgreSQL is not supported");
+      const db = await startEmbeddedPostgresTestDatabase("paperclip-db-backup-socket-", options);
+      context.onTestFinished(db.cleanup);
+      const tcpUrl = db.connectionString;
+      const probe = postgres(tcpUrl, { max: 1 });
+      let socketDir: string;
+      try {
+        const [row] = await probe`SHOW unix_socket_directories`;
+        socketDir = row.unix_socket_directories.split(",")[0].trim();
+        if (native) {
+          const [version] = await probe`SHOW server_version_num`;
+          const serverMajor = Math.floor(Number(version.server_version_num) / 10_000);
+          const [pgDumpMajor] = nativeClientMajors;
+          if (pgDumpMajor < serverMajor) {
+            context.skip(`pg_dump ${pgDumpMajor} cannot dump PostgreSQL ${serverMajor}`);
+          }
+          if (serverMajor < 17 && pgDumpMajor >= 17) {
+            context.skip(`PostgreSQL ${serverMajor} cannot restore pg_dump ${pgDumpMajor}'s SET transaction_timeout`);
+          }
+        }
+      } finally {
+        await probe.end();
+      }
+      expect(path.isAbsolute(socketDir)).toBe(true);
+      const url = new URL(tcpUrl);
+      url.hostname = "127.0.0.2";
+      url.searchParams.set("host", socketDir);
+      const sourceUrl = url.toString();
+      const targetUrl = await createSiblingDatabase(sourceUrl, "socket_restore_target");
+      const source = createDb(sourceUrl, { connectTimeoutSeconds: 2 }).$client;
+      const target = createDb(targetUrl, { connectTimeoutSeconds: 2 }).$client;
+      const originalPgDumpPath = process.env.PAPERCLIP_PG_DUMP_PATH;
+      const originalPsqlPath = process.env.PAPERCLIP_PSQL_PATH;
+      try {
+        if (!native) {
+          const missingTools = createTempDir("paperclip-no-native-tools-");
+          process.env.PAPERCLIP_PG_DUMP_PATH = path.join(missingTools, "pg_dump");
+          process.env.PAPERCLIP_PSQL_PATH = path.join(missingTools, "psql");
+        }
+        const [connection] = await source`SELECT inet_server_addr() AS address`;
+        expect(connection.address).toBeNull();
+        expect(await getPostgresDataDirectory(sourceUrl)).toBe(await getPostgresDataDirectory(tcpUrl));
+        await source`CREATE TABLE socket_probe (value text NOT NULL)`;
+        await source`INSERT INTO socket_probe VALUES ('socket-backup-fixture')`;
+        const backup = await runDatabaseBackup({
+          connectionString: sourceUrl,
+          backupDir: createTempDir("paperclip-socket-backup-"),
+          retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 2 },
+          backupEngine,
+        });
+        const dump = gunzipSync(fs.readFileSync(backup.backupFile)).toString("utf8");
+        expect(dump).toContain(native ? "-- PostgreSQL database dump" : "-- Paperclip database backup");
+        await runDatabaseRestore({ connectionString: targetUrl, backupFile: backup.backupFile });
+        const [restored] = await target`SELECT value FROM socket_probe`;
+        expect(restored.value).toBe("socket-backup-fixture");
+      } finally {
+        if (originalPgDumpPath === undefined) {
+          delete process.env.PAPERCLIP_PG_DUMP_PATH;
+        } else {
+          process.env.PAPERCLIP_PG_DUMP_PATH = originalPgDumpPath;
+        }
+        if (originalPsqlPath === undefined) {
+          delete process.env.PAPERCLIP_PSQL_PATH;
+        } else {
+          process.env.PAPERCLIP_PSQL_PATH = originalPsqlPath;
+        }
+        await closeRegisteredClients(sourceUrl);
+      }
+    },
   );
 });

@@ -66,3 +66,60 @@ describe("parsePiStdoutLine", () => {
     expect(entries).toContainEqual({ kind: "stderr", ts, text: "rate limited" });
   });
 });
+
+describe("parsePiStdoutLine message_end (upstream #11781)", () => {
+  beforeEach(() => resetParserState());
+
+  it("renders user messages as user transcript entries", () => {
+    const line = JSON.stringify({
+      type: "message_end",
+      message: {
+        role: "user",
+        content: [{ type: "text", text: "## Paperclip Wake Payload" }],
+      },
+    });
+
+    expect(parsePiStdoutLine(line, ts)).toEqual([
+      { kind: "user", ts, text: "## Paperclip Wake Payload" },
+    ]);
+  });
+
+  it("does not duplicate tool-result messages", () => {
+    const line = JSON.stringify({
+      type: "message_end",
+      message: {
+        role: "toolResult",
+        content: [{ type: "text", text: "file contents" }],
+      },
+    });
+
+    expect(parsePiStdoutLine(line, ts)).toEqual([]);
+  });
+
+  it("keeps assistant text and thinking entries", () => {
+    const line = JSON.stringify({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "checking" },
+          { type: "text", text: "done" },
+        ],
+      },
+    });
+
+    expect(parsePiStdoutLine(line, ts)).toEqual([
+      { kind: "thinking", ts, text: "checking" },
+      { kind: "assistant", ts, text: "done" },
+    ]);
+  });
+
+  it("ignores unsupported message roles", () => {
+    const line = JSON.stringify({
+      type: "message_end",
+      message: { role: "system", content: "internal message" },
+    });
+
+    expect(parsePiStdoutLine(line, ts)).toEqual([]);
+  });
+});
